@@ -1,0 +1,221 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// Multi-Tenant SaaS Core — database schema (PostgreSQL)
+//
+// Layers:
+//   Platform (global):  User, Plan, Feature, PlanFeature, Tenant
+//   Membership:         Membership  (User <-> Tenant, carries the tenant role)
+//   Tenant-owned data:  Project, Task, AuditLog  (every row has tenantId)
+//
+// Isolation strategy: shared database, shared schema, `tenantId` discriminator
+// column on every tenant-owned table. Composite FKs (projectId + tenantId)
+// make it impossible at the DB level for a Task to point at another tenant's
+// Project.
+// ─────────────────────────────────────────────────────────────────────────────
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum TenantRole {
+  TENANT_ADMIN
+  TENANT_USER
+}
+
+enum TenantStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum ProjectStatus {
+  ACTIVE
+  ARCHIVED
+}
+
+enum TaskStatus {
+  TODO
+  IN_PROGRESS
+  DONE
+}
+
+// ── Platform layer ──────────────────────────────────────────────────────────
+
+/// A person who can log in. Global identity: one user can belong to many tenants.
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique @db.VarChar(255) /// stored lower-cased
+  name         String   @db.VarChar(120)
+  passwordHash String
+  /// Platform-level role. Super Admins manage plans/features/tenants and are
+  /// intentionally NOT members of tenants (they cannot read tenant data).
+  isSuperAdmin Boolean  @default(false)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  memberships   Membership[]
+  projects      Project[]    @relation("ProjectCreator")
+  tasksCreated  Task[]       @relation("TaskCreator")
+  tasksAssigned Task[]       @relation("TaskAssignee")
+  auditLogs     AuditLog[]
+
+  @@map("users")
+}
+
+/// A subscription plan (e.g. Starter / Pro / Enterprise).
+model Plan {
+  id          String   @id @default(uuid()) @db.Uuid
+  key         String   @unique @db.VarChar(50) /// machine name, e.g. "pro"
+  name        String   @db.VarChar(100)
+  description String?  @db.VarChar(500)
+  priceCents  Int      @default(0)
+  /// Hard limit on members per tenant. null = unlimited.
+  maxMembers  Int?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  features PlanFeature[]
+  tenants  Tenant[]
+
+  @@map("plans")
+}
+
+/// A gateable module of the product (e.g. "tasks", "reports").
+model Feature {
+  id          String   @id @default(uuid()) @db.Uuid
+  key         String   @unique @db.VarChar(50) /// referenced in code by requireFeature("tasks")
+  name        String   @db.VarChar(100)
+  description String?  @db.VarChar(500)
+  createdAt   DateTime @default(now())
+
+  plans PlanFeature[]
+
+  @@map("features")
+}
+
+/// Join table: a row exists <=> the feature is ENABLED on that plan.
+/// Toggling a feature on = insert, off = delete. No redundant "false" rows.
+model PlanFeature {
+  planId    String   @db.Uuid
+  featureId String   @db.Uuid
+  createdAt DateTime @default(now())
+
+  plan    Plan    @relation(fields: [planId], references: [id], onDelete: Cascade)
+  feature Feature @relation(fields: [featureId], references: [id], onDelete: Cascade)
+
+  @@id([planId, featureId]) // also serves lookups by planId
+  @@index([featureId]) // reverse lookup: which plans have feature X
+  @@map("plan_features")
+}
+
+/// An organization / customer account.
+model Tenant {
+  id        String       @id @default(uuid()) @db.Uuid
+  name      String       @db.VarChar(120)
+  slug      String       @unique @db.VarChar(60) /// URL-safe, used in the X-Tenant-ID header
+  status    TenantStatus @default(ACTIVE)
+  planId    String       @db.Uuid
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+
+  /// Restrict: a plan that still has tenants cannot be deleted.
+  plan        Plan         @relation(fields: [planId], references: [id], onDelete: Restrict)
+  memberships Membership[]
+  projects    Project[]
+  tasks       Task[]
+  auditLogs   AuditLog[]
+
+  @@index([planId])
+  @@map("tenants")
+}
+
+// ── Membership layer ────────────────────────────────────────────────────────
+
+/// Which users belong to which tenant, and with what role.
+/// The role lives here (not on User) so the same person can be an admin in
+/// one tenant and a regular user in another.
+model Membership {
+  id        String     @id @default(uuid()) @db.Uuid
+  userId    String     @db.Uuid
+  tenantId  String     @db.Uuid
+  role      TenantRole @default(TENANT_USER)
+  createdAt DateTime   @default(now())
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, tenantId]) // one membership per user per tenant; also indexes userId
+  @@index([tenantId, role])
+  @@map("memberships")
+}
+
+// ── Tenant-owned data ───────────────────────────────────────────────────────
+
+model Project {
+  id          String        @id @default(uuid()) @db.Uuid
+  tenantId    String        @db.Uuid
+  name        String        @db.VarChar(150)
+  description String?       @db.VarChar(2000)
+  status      ProjectStatus @default(ACTIVE)
+  createdById String?       @db.Uuid
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  tenant    Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  createdBy User?  @relation("ProjectCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  tasks     Task[]
+
+  @@unique([tenantId, name]) // project names unique per tenant, not globally
+  @@unique([id, tenantId]) // target for the composite FK from Task
+  @@index([tenantId, createdAt])
+  @@map("projects")
+}
+
+model Task {
+  id          String     @id @default(uuid()) @db.Uuid
+  tenantId    String     @db.Uuid
+  projectId   String     @db.Uuid
+  title       String     @db.VarChar(200)
+  description String?    @db.VarChar(2000)
+  status      TaskStatus @default(TODO)
+  dueDate     DateTime?
+  assigneeId  String?    @db.Uuid
+  createdById String?    @db.Uuid
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  tenant    Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  /// Composite FK: (projectId, tenantId) -> projects(id, tenantId).
+  /// The DB itself rejects a task whose project belongs to another tenant.
+  project   Project @relation(fields: [projectId, tenantId], references: [id, tenantId], onDelete: Cascade)
+  assignee  User?   @relation("TaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+  createdBy User?   @relation("TaskCreator", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, projectId])
+  @@index([tenantId, status])
+  @@index([tenantId, assigneeId])
+  @@map("tasks")
+}
+
+/// Append-only log of mutations inside a tenant (gated by the "audit_logs" feature).
+model AuditLog {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @db.Uuid
+  actorId   String?  @db.Uuid
+  action    String   @db.VarChar(60) /// e.g. "project.created"
+  entity    String   @db.VarChar(60)
+  entityId  String?  @db.Uuid
+  metadata  Json?
+  createdAt DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  actor  User?  @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, createdAt(sort: Desc)])
+  @@map("audit_logs")
+}

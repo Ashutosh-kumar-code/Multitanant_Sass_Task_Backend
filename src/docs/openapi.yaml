@@ -1,0 +1,643 @@
+openapi: 3.0.3
+info:
+  title: SaaS Core API
+  version: 1.0.0
+  description: |
+    Multi-tenant SaaS core: strict tenant isolation, plan-based feature gating, JWT auth and RBAC.
+
+    **How to try it**
+    1. `POST /api/v1/auth/login` with a demo account (password for all: `Password@123`):
+       - Super Admin: `superadmin@saascore.dev`
+       - Acme (Starter plan): `admin@acme.com`, `user@acme.com`
+       - Globex (Pro plan): `admin@globex.com`, `user@globex.com`
+       - Initech (Enterprise plan): `admin@initech.com`
+       - Member of all 3 tenants: `consultant@demo.com`
+    2. Click **Authorize**, paste the `token` into *bearerAuth*, and for tenant endpoints enter a tenant slug
+       (e.g. `globex`) into *tenantHeader*.
+
+    **Request pipeline**
+    - `/admin/*`: JWT, then Super Admin check
+    - `/tenant/*`: JWT, then `X-Tenant-ID` resolved and membership verified
+    - `/projects`, `/tasks`, `/reports`, `/audit-logs`: same as `/tenant/*`, plus a feature-gate check against the tenant's plan
+
+    **Error format** (all errors): `{ "error": { "code": "FEATURE_NOT_IN_PLAN", "message": "...", "details": ... } }`
+servers:
+  - url: /
+    description: This server
+tags:
+  - name: Auth
+  - name: Admin - Plans & Features
+    description: Super Admin only
+  - name: Admin - Tenants
+    description: Super Admin only
+  - name: Tenant
+    description: Requires X-Tenant-ID
+  - name: Projects
+    description: "Feature: projects"
+  - name: Tasks
+    description: "Feature: tasks"
+  - name: Reports
+    description: "Feature: reports"
+  - name: Audit Logs
+    description: "Feature: audit_logs (Tenant Admin only)"
+  - name: System
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    tenantHeader:
+      type: apiKey
+      in: header
+      name: X-Tenant-ID
+      description: Tenant slug (e.g. `acme`) or tenant UUID
+
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+
+  responses:
+    NoContent:
+      description: Deleted
+    Unauthorized:
+      description: Missing/invalid/expired token
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Forbidden:
+      description: Role not allowed, feature not in plan (FEATURE_NOT_IN_PLAN), plan limit (PLAN_LIMIT_REACHED) or tenant suspended (TENANT_SUSPENDED)
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    NotFound:
+      description: Not found (also returned for other tenants' records, to avoid leaking their existence)
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    ValidationError:
+      description: Request validation failed
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Conflict:
+      description: Unique constraint violated
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string, example: FEATURE_NOT_IN_PLAN }
+            message: { type: string }
+            details: {}
+    PageMeta:
+      type: object
+      properties:
+        page: { type: integer }
+        limit: { type: integer }
+        total: { type: integer }
+        totalPages: { type: integer }
+    TenantRef:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        slug: { type: string }
+        status: { type: string, enum: [ACTIVE, SUSPENDED] }
+        plan: { type: object, properties: { key: { type: string }, name: { type: string } } }
+    Membership:
+      type: object
+      properties:
+        role: { type: string, enum: [TENANT_ADMIN, TENANT_USER] }
+        tenant: { $ref: '#/components/schemas/TenantRef' }
+    User:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string }
+        name: { type: string }
+        isSuperAdmin: { type: boolean }
+    Plan:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        key: { type: string, example: pro }
+        name: { type: string, example: Pro }
+        description: { type: string, nullable: true }
+        priceCents: { type: integer, example: 2900 }
+        maxMembers: { type: integer, nullable: true, example: 10 }
+        isActive: { type: boolean }
+        features: { type: array, items: { type: string }, example: [projects, reports, tasks] }
+        tenantCount: { type: integer }
+    PlanInput:
+      type: object
+      required: [key, name, priceCents]
+      properties:
+        key: { type: string, example: growth }
+        name: { type: string, example: Growth }
+        description: { type: string }
+        priceCents: { type: integer, example: 4900 }
+        maxMembers: { type: integer, nullable: true, example: 25 }
+        featureKeys: { type: array, items: { type: string }, example: [projects, tasks] }
+    Feature:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        key: { type: string, example: tasks }
+        name: { type: string }
+        description: { type: string }
+        planCount: { type: integer }
+    Tenant:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        slug: { type: string }
+        status: { type: string, enum: [ACTIVE, SUSPENDED] }
+        plan: { type: object, properties: { id: { type: string }, key: { type: string }, name: { type: string } } }
+        memberCount: { type: integer }
+        createdAt: { type: string, format: date-time }
+    Member:
+      type: object
+      properties:
+        id: { type: string, format: uuid, description: Membership id }
+        role: { type: string, enum: [TENANT_ADMIN, TENANT_USER] }
+        createdAt: { type: string, format: date-time }
+        user: { type: object, properties: { id: { type: string }, name: { type: string }, email: { type: string }, isActive: { type: boolean } } }
+    Project:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string, nullable: true }
+        status: { type: string, enum: [ACTIVE, ARCHIVED] }
+        createdBy: { type: object, nullable: true, properties: { id: { type: string }, name: { type: string } } }
+        _count: { type: object, properties: { tasks: { type: integer } } }
+        createdAt: { type: string, format: date-time }
+    Task:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        description: { type: string, nullable: true }
+        status: { type: string, enum: [TODO, IN_PROGRESS, DONE] }
+        dueDate: { type: string, format: date-time, nullable: true }
+        project: { type: object, properties: { id: { type: string }, name: { type: string } } }
+        assignee: { type: object, nullable: true, properties: { id: { type: string }, name: { type: string }, email: { type: string } } }
+        createdById: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Liveness + DB check
+      security: []
+      responses:
+        '200': { description: OK }
+
+  # ── Auth ──────────────────────────────────────────────────────────────────
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Log in with email + password
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, example: admin@globex.com }
+                password: { type: string, example: Password@123 }
+      responses:
+        '200':
+          description: JWT plus the tenants the user can switch between
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: { type: string }
+                  user: { $ref: '#/components/schemas/User' }
+                  memberships: { type: array, items: { $ref: '#/components/schemas/Membership' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { description: Too many login attempts }
+  /api/v1/auth/me:
+    get:
+      tags: [Auth]
+      summary: Current user and memberships
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+                  memberships: { type: array, items: { $ref: '#/components/schemas/Membership' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ── Admin: plans & features ───────────────────────────────────────────────
+  /api/v1/admin/features:
+    get:
+      tags: [Admin - Plans & Features]
+      summary: List the gateable feature catalogue
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Feature' } } } } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/admin/plans:
+    get:
+      tags: [Admin - Plans & Features]
+      summary: List plans with their enabled features
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Plan' } } } } } } }
+    post:
+      tags: [Admin - Plans & Features]
+      summary: Create a plan
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/PlanInput' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { type: object, properties: { data: { $ref: '#/components/schemas/Plan' } } } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/admin/plans/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      tags: [Admin - Plans & Features]
+      summary: Get a plan
+      responses:
+        '200': { description: OK }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Admin - Plans & Features]
+      summary: Update plan details (name, price, maxMembers, isActive)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                description: { type: string, nullable: true }
+                priceCents: { type: integer }
+                maxMembers: { type: integer, nullable: true }
+                isActive: { type: boolean }
+      responses:
+        '200': { description: OK }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Admin - Plans & Features]
+      summary: Delete a plan (only if no tenants use it)
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/admin/plans/{id}/features:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    put:
+      tags: [Admin - Plans & Features]
+      summary: Replace the full feature set of a plan (atomic)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [featureKeys], properties: { featureKeys: { type: array, items: { type: string }, example: [projects, tasks] } } }
+      responses:
+        '200': { description: Updated plan }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/admin/plans/{id}/features/{featureKey}:
+    parameters:
+      - { $ref: '#/components/parameters/Id' }
+      - { name: featureKey, in: path, required: true, schema: { type: string, example: reports } }
+    put:
+      tags: [Admin - Plans & Features]
+      summary: Toggle one feature on/off for a plan (idempotent)
+      description: Takes effect on the next request of every tenant on this plan; no re-login needed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [enabled], properties: { enabled: { type: boolean } } }
+      responses:
+        '200': { description: Updated plan, content: { application/json: { schema: { type: object, properties: { data: { $ref: '#/components/schemas/Plan' } } } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ── Admin: tenants ────────────────────────────────────────────────────────
+  /api/v1/admin/tenants:
+    get:
+      tags: [Admin - Tenants]
+      summary: List tenants
+      parameters:
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { name: search, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { type: string, enum: [ACTIVE, SUSPENDED] } }
+        - { name: planId, in: query, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Tenant' } }
+                  meta: { $ref: '#/components/schemas/PageMeta' }
+    post:
+      tags: [Admin - Tenants]
+      summary: Onboard a tenant with its first Tenant Admin (one transaction)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, slug, planId, admin]
+              properties:
+                name: { type: string, example: Umbrella Corp }
+                slug: { type: string, example: umbrella }
+                planId: { type: string, format: uuid }
+                admin:
+                  type: object
+                  required: [name, email, password]
+                  properties:
+                    name: { type: string, example: Uma Admin }
+                    email: { type: string, example: admin@umbrella.com }
+                    password: { type: string, example: Password@123 }
+      responses:
+        '201': { description: Created }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/admin/tenants/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      tags: [Admin - Tenants]
+      summary: Get a tenant
+      responses:
+        '200': { description: OK }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Admin - Tenants]
+      summary: Rename, change plan, or suspend/reactivate a tenant
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                planId: { type: string, format: uuid }
+                status: { type: string, enum: [ACTIVE, SUSPENDED] }
+      responses:
+        '200': { description: OK }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ── Tenant ────────────────────────────────────────────────────────────────
+  /api/v1/tenant/context:
+    get:
+      tags: [Tenant]
+      summary: Tenant, my role, plan and per-feature enabled flags (drives frontend gating)
+      security: [{ bearerAuth: [], tenantHeader: [] }]
+      responses:
+        '200': { description: OK }
+        '400': { description: Missing/malformed X-Tenant-ID }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/tenant/members:
+    get:
+      tags: [Tenant]
+      summary: List members of the tenant
+      security: [{ bearerAuth: [], tenantHeader: [] }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Member' } } } } } } }
+    post:
+      tags: [Tenant]
+      summary: Add a member (Tenant Admin). Enforces the plan's maxMembers.
+      security: [{ bearerAuth: [], tenantHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, example: newhire@globex.com }
+                name: { type: string, description: Required if the user does not exist yet }
+                password: { type: string, description: Required if the user does not exist yet }
+                role: { type: string, enum: [TENANT_ADMIN, TENANT_USER], default: TENANT_USER }
+      responses:
+        '201': { description: Created }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/tenant/members/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    patch:
+      tags: [Tenant]
+      summary: Change a member's role (Tenant Admin). Cannot demote the last admin.
+      security: [{ bearerAuth: [], tenantHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [role], properties: { role: { type: string, enum: [TENANT_ADMIN, TENANT_USER] } } }
+      responses:
+        '200': { description: OK }
+        '400': { description: Would leave the tenant without an admin }
+    delete:
+      tags: [Tenant]
+      summary: Remove a member (Tenant Admin). Cannot remove the last admin.
+      security: [{ bearerAuth: [], tenantHeader: [] }]
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+
+  # ── Projects ──────────────────────────────────────────────────────────────
+  /api/v1/projects:
+    get:
+      tags: [Projects]
+      summary: List projects
+      security: [{ bearerAuth: [], tenantHeader: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { name: status, in: query, schema: { type: string, enum: [ACTIVE, ARCHIVED] } }
+        - { name: search, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Project' } }
+                  meta: { $ref: '#/components/schemas/PageMeta' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Projects]
+      summary: Create a project
+      security: [{ bearerAuth: [], tenantHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, example: Launch Campaign }
+                description: { type: string }
+      responses:
+        '201': { description: Created }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      tags: [Projects]
+      summary: Get a project
+      security: [{ bearerAuth: [], tenantHeader: [] }]
+      responses:
+        '200': { description: OK }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Projects]
+      summary: Update a project
+      security: [{ bearerAuth: [], tenantHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                description: { type: string, nullable: true }
+                status: { type: string, enum: [ACTIVE, ARCHIVED] }
+      responses:
+        '200': { description: OK }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Projects]
+      summary: Delete a project and its tasks (Tenant Admin)
+      security: [{ bearerAuth: [], tenantHeader: [] }]
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  # ── Tasks ─────────────────────────────────────────────────────────────────
+  /api/v1/tasks:
+    get:
+      tags: [Tasks]
+      summary: List tasks
+      security: [{ bearerAuth: [], tenantHeader: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { name: projectId, in: query, schema: { type: string, format: uuid } }
+        - { name: status, in: query, schema: { type: string, enum: [TODO, IN_PROGRESS, DONE] } }
+        - { name: assigneeId, in: query, schema: { type: string, format: uuid } }
+        - { name: mine, in: query, schema: { type: string, enum: ['true', 'false'] } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Task' } }
+                  meta: { $ref: '#/components/schemas/PageMeta' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Tasks]
+      summary: Create a task (project and assignee must belong to the same tenant)
+      security: [{ bearerAuth: [], tenantHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [projectId, title]
+              properties:
+                projectId: { type: string, format: uuid }
+                title: { type: string }
+                description: { type: string }
+                status: { type: string, enum: [TODO, IN_PROGRESS, DONE] }
+                dueDate: { type: string, format: date-time }
+                assigneeId: { type: string, format: uuid }
+      responses:
+        '201': { description: Created }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/tasks/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      tags: [Tasks]
+      summary: Get a task
+      security: [{ bearerAuth: [], tenantHeader: [] }]
+      responses:
+        '200': { description: OK }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Tasks]
+      summary: Update a task (Tenant Users only their own/assigned tasks)
+      security: [{ bearerAuth: [], tenantHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                description: { type: string, nullable: true }
+                status: { type: string, enum: [TODO, IN_PROGRESS, DONE] }
+                dueDate: { type: string, format: date-time, nullable: true }
+                assigneeId: { type: string, format: uuid, nullable: true }
+      responses:
+        '200': { description: OK }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    delete:
+      tags: [Tasks]
+      summary: Delete a task (Tenant Admin)
+      security: [{ bearerAuth: [], tenantHeader: [] }]
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+
+  # ── Reports / Audit ───────────────────────────────────────────────────────
+  /api/v1/reports/summary:
+    get:
+      tags: [Reports]
+      summary: Tenant analytics summary
+      security: [{ bearerAuth: [], tenantHeader: [] }]
+      responses:
+        '200': { description: OK }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/audit-logs:
+    get:
+      tags: [Audit Logs]
+      summary: List audit log entries (Tenant Admin)
+      security: [{ bearerAuth: [], tenantHeader: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { name: entity, in: query, schema: { type: string, example: project } }
+      responses:
+        '200': { description: OK }
+        '403': { $ref: '#/components/responses/Forbidden' }
