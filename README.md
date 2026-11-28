@@ -9,9 +9,10 @@ Node.js + Express 5 + PostgreSQL (Prisma) backend for a multi-tenant SaaS:
 
 | | |
 |---|---|
-| Live API | `https://<your-render-service>.onrender.com` |
-| Swagger docs | `https://<your-render-service>.onrender.com/docs` |
-| Frontend repo | `<link>` |
+| Live API | https://multitanant-sass-task-backend.onrender.com |
+| Swagger docs | https://multitanant-sass-task-backend.onrender.com/docs |
+| Live frontend | https://multitanant-sass-task-frontend-three.vercel.app |
+| Frontend repo | https://github.com/Ashutosh-kumar-code/Multitanant_Sass_Task_Frontend |
 
 ---
 
